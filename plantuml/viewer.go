@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"image"
+	"image/color"
 	_ "image/png" // 导入 PNG 解码器
 	"io/ioutil"
 	"log"
@@ -97,14 +98,16 @@ type Viewer struct {
 	content        string
 	imageView      *canvas.Image
 	imageContainer *scalableImageContainer // 包裹图像的容器，用于控制缩放
+	background     *canvas.Rectangle       // 铺在整个查看区域底下的底色，跟随图的背景色
+	bgColor        color.Color             // 渲染出的图的背景色（取自图的左上角像素）
 	container      *fyne.Container
 	scroll         *container.Scroll // 滚动容器引用
 	rendered       bool
-	lastModified   time.Time // 文件最后修改时间
-	stopMonitoring chan bool // 停止监控的信号通道
-	onFileChanged  func()    // 文件变化时的回调函数
-	scale          float32   // 缩放比例（1.0 = 100%）
-	originalSize   fyne.Size // 原始图片大小
+	lastModified   time.Time    // 文件最后修改时间
+	stopMonitoring chan bool    // 停止监控的信号通道
+	onFileChanged  func()       // 文件变化时的回调函数
+	scale          float32      // 缩放比例（1.0 = 100%）
+	originalSize   fyne.Size    // 原始图片大小
 	mu             sync.RWMutex // 保护 scale 和 originalSize 的并发访问
 }
 
@@ -161,7 +164,45 @@ func (v *Viewer) initComponents() {
 
 	// 创建滚动容器并保存引用
 	v.scroll = container.NewScroll(v.imageContainer)
-	v.container = container.NewMax(v.scroll)
+
+	// 底色铺满整个查看区域（含图以外的部分）：图小于窗口时露出的不再是主题的白底，
+	// 而是图自己的背景色（如 skinparam backgroundColor 设的护眼色）。渲染前先透明。
+	v.background = canvas.NewRectangle(color.Transparent)
+	v.container = container.NewStack(v.background, v.scroll)
+}
+
+// backgroundColorOf 取图的背景色：PlantUML 的背景铺满整张图，左上角像素就是背景色。
+// 图是透明背景（alpha 为 0）时返回透明，不额外铺色。
+func backgroundColorOf(img image.Image) color.Color {
+	if img == nil {
+		return color.Transparent
+	}
+	b := img.Bounds()
+	if b.Empty() {
+		return color.Transparent
+	}
+	c := color.NRGBAModel.Convert(img.At(b.Min.X, b.Min.Y)).(color.NRGBA)
+	if c.A == 0 {
+		return color.Transparent
+	}
+	return c
+}
+
+// applyBackground 把渲染时取到的背景色铺到查看区域底下。必须在 UI 线程中调用。
+func (v *Viewer) applyBackground() {
+	v.mu.RLock()
+	c := v.bgColor
+	v.mu.RUnlock()
+	if c == nil {
+		c = color.Transparent
+	}
+	v.background.FillColor = c
+	v.background.Refresh()
+	// 渲染出错时 showRenderError 会把滚动容器换成错误提示，成功后换回来
+	if len(v.container.Objects) > 1 && v.container.Objects[1] != v.scroll {
+		v.container.Objects[1] = v.scroll
+		v.container.Refresh()
+	}
 }
 
 // GetCanvas 返回查看器的Canvas对象
@@ -195,6 +236,7 @@ func (v *Viewer) renderPlantUML() {
 	fyne.Do(func() {
 		v.imageView.Resource = img
 		v.imageView.Refresh()
+		v.applyBackground()
 		v.rendered = true
 
 		// 延迟适应窗口大小（等待布局完成）
@@ -207,8 +249,8 @@ func (v *Viewer) renderPlantUML() {
 				fyne.Do(func() {
 					success := false
 					if v.scroll != nil &&
-					   v.scroll.Size().Width >= MinContainerSize &&
-					   v.scroll.Size().Height >= MinContainerSize {
+						v.scroll.Size().Width >= MinContainerSize &&
+						v.scroll.Size().Height >= MinContainerSize {
 						v.FitToWindow()
 						success = true
 					}
@@ -216,7 +258,7 @@ func (v *Viewer) renderPlantUML() {
 				})
 
 				if <-done {
-					break  // 成功则退出循环
+					break // 成功则退出循环
 				}
 			}
 		}()
@@ -337,8 +379,11 @@ func (v *Viewer) renderUsingJar() (fyne.Resource, error) {
 		log.Printf("警告：无法解码图像以获取尺寸: %v", err)
 	} else {
 		bounds := img.Bounds()
+		v.mu.Lock()
 		v.originalSize = fyne.NewSize(float32(bounds.Dx()), float32(bounds.Dy()))
-		log.Printf("保存原始图像尺寸: %dx%d", bounds.Dx(), bounds.Dy())
+		v.bgColor = backgroundColorOf(img)
+		v.mu.Unlock()
+		log.Printf("保存原始图像尺寸: %dx%d, 背景色: %v", bounds.Dx(), bounds.Dy(), v.bgColor)
 	}
 
 	// 自动导出 PNG 到源文件所在目录
@@ -407,8 +452,11 @@ func (v *Viewer) renderUsingCommandLine() (fyne.Resource, error) {
 		log.Printf("警告：无法解码图像以获取尺寸: %v", err)
 	} else {
 		bounds := img.Bounds()
+		v.mu.Lock()
 		v.originalSize = fyne.NewSize(float32(bounds.Dx()), float32(bounds.Dy()))
-		log.Printf("保存原始图像尺寸: %dx%d", bounds.Dx(), bounds.Dy())
+		v.bgColor = backgroundColorOf(img)
+		v.mu.Unlock()
+		log.Printf("保存原始图像尺寸: %dx%d, 背景色: %v", bounds.Dx(), bounds.Dy(), v.bgColor)
 	}
 
 	// 自动导出 PNG 到源文件所在目录
@@ -441,7 +489,8 @@ func (v *Viewer) showRenderError(message string) {
 
 	// 在UI线程中更新界面
 	fyne.Do(func() {
-		v.container.Objects[0] = container.NewCenter(errorContainer)
+		// Objects[0] 是底色，Objects[1] 才是滚动容器
+		v.container.Objects[1] = container.NewCenter(errorContainer)
 		v.container.Refresh()
 	})
 }
@@ -471,6 +520,7 @@ func (v *Viewer) renderSynchronously() error {
 	// 渲染成功，更新UI
 	v.imageView.Resource = img
 	v.imageView.Refresh()
+	v.applyBackground()
 	v.rendered = true
 
 	// 延迟适应窗口大小（等待布局完成）
@@ -483,8 +533,8 @@ func (v *Viewer) renderSynchronously() error {
 			fyne.Do(func() {
 				success := false
 				if v.scroll != nil &&
-				   v.scroll.Size().Width >= MinContainerSize &&
-				   v.scroll.Size().Height >= MinContainerSize {
+					v.scroll.Size().Width >= MinContainerSize &&
+					v.scroll.Size().Height >= MinContainerSize {
 					v.FitToWindow()
 					success = true
 				}
@@ -492,7 +542,7 @@ func (v *Viewer) renderSynchronously() error {
 			})
 
 			if <-done {
-				break  // 成功则退出循环
+				break // 成功则退出循环
 			}
 		}
 	}()
