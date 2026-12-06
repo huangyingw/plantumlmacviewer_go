@@ -63,8 +63,13 @@ fmt:
 install: build
 	@echo "安装 $(APP_NAME) 到 $(INSTALL_BIN_DIR)..."
 	@mkdir -p $(INSTALL_BIN_DIR)
-	@cp $(BINDIR)/$(APP_NAME) $(INSTALL_BIN_DIR)/$(APP_NAME)
-	@chmod +x $(INSTALL_BIN_DIR)/$(APP_NAME)
+	@# 先复制成临时文件再 mv 替换, 不直接 cp 覆盖已安装的文件:
+	@# macOS 按 vnode 缓存代码签名, 原地覆盖(inode 不变)正在运行的旧二进制后,
+	@# 新二进制会因页哈希不匹配一启动就被 SIGKILL(rc=137); mv 让目标换成新 inode,
+	@# 仍在运行的旧进程也不受影响。
+	@cp $(BINDIR)/$(APP_NAME) $(INSTALL_BIN_DIR)/.$(APP_NAME).tmp
+	@chmod +x $(INSTALL_BIN_DIR)/.$(APP_NAME).tmp
+	@mv -f $(INSTALL_BIN_DIR)/.$(APP_NAME).tmp $(INSTALL_BIN_DIR)/$(APP_NAME)
 	@echo "安装完成: $(INSTALL_BIN_DIR)/$(APP_NAME)"
 
 # 卸载应用

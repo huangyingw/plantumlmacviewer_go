@@ -50,6 +50,21 @@ go build -o plantuml-viewer
 ./plantuml-viewer -help
 ```
 
+### 安装到系统
+
+```bash
+# 构建并安装到 /usr/local/bin/plantumlviewer
+make install
+
+# 自定义安装前缀（安装到 ~/.local/bin）
+make install PREFIX=$HOME/.local
+
+# 卸载
+make uninstall
+```
+
+升级时直接再执行一次 `make install` 即可，不需要先删除旧文件，旧版查看器开着也没关系：安装时先写临时文件再整体替换目标。请不要手工用 `cp` 覆盖已安装的二进制——在 macOS 上原地覆盖正在运行的旧文件后，新二进制会一启动就被系统终止（退出码 137）。
+
 ## 使用方法
 
 1. 在命令行中启动应用程序，并指定PlantUML文件路径
